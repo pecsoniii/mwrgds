@@ -26,6 +26,8 @@
     <string name="home">Home</string>
     <string name="setting">Settings</string>
     <string name="start_game">Start Game</string>
+    <string name="performance_mode_title">Performance mode</string>
+    <string name="performance_mode_failed">Could not change the performance mode</string>
     <string name="file_browser">File Browser</string>
     <string name="back">Back</string>
     <string name="use_this_folder">Use this Folder</string>

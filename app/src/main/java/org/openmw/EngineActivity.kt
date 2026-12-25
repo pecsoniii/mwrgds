@@ -15,6 +15,7 @@ import org.openmw.companion.BarterTopOverlay
 import org.openmw.companion.CombatTargetTopOverlay
 import org.openmw.companion.CompanionScreen
 import org.openmw.companion.ConversationHistoryOverlay
+import org.openmw.companion.TopScreenQuickSlots
 import org.openmw.companion.GameStateRepository
 import org.openmw.companion.OptionsMenuOverlay
 import org.openmw.companion.UiSounds
@@ -132,6 +133,7 @@ import org.openmw.ui.controls.UIStateManager.uqmJNI
 import org.openmw.ui.controls.VirtualKeyboard
 import org.openmw.ui.overlay.ExpandableCircleButton
 import org.openmw.ui.overlay.SingleScreenKeyboardButton
+import org.openmw.ui.overlay.TopScreenKeyboardButton
 import org.openmw.ui.view.readGameResolutionFromConfig
 import org.openmw.utils.sendKeyEvent
 import org.openmw.ui.overlay.GridOverlay
@@ -613,6 +615,8 @@ class EngineActivity : SDLActivity() {
                         val virtualKeyboard by GameFilesPreferences
                             .useVirtualKeyboard(this@EngineActivity)
                             .collectAsState(initial = true)
+                        val topKeyboardButton by UiPreferences.topKeyboardButtonFlow().collectAsState()
+                        val topQuickSlotsButton by UiPreferences.topQuickSlotsButtonFlow().collectAsState()
                         val isVibrationOn by GameFilesPreferences.loadVibrationState(this@EngineActivity).collectAsState(initial = true)
 
                         BackHandler {
@@ -730,6 +734,23 @@ class EngineActivity : SDLActivity() {
                                 context = this@EngineActivity,
                                 virtualKeyboard = virtualKeyboard
                             )
+                            // Issue #15: the quick slot row, its button beside the keyboard button.
+                            TopScreenQuickSlots(context = this@EngineActivity, buttonSlot = 1)
+                        } else {
+                            // TWO-SCREEN, both opt-in (DS Settings -> Controls), the pref the only
+                            // gate for the same reasons as above. The keyboard button raises the
+                            // companion's keyboard on the bottom screen; the quick slot button is
+                            // the Single Screen one unchanged, and takes the corner itself when the
+                            // keyboard button is off rather than leaving a gap beside it.
+                            if (topKeyboardButton) {
+                                TopScreenKeyboardButton(context = this@EngineActivity)
+                            }
+                            if (topQuickSlotsButton) {
+                                TopScreenQuickSlots(
+                                    context = this@EngineActivity,
+                                    buttonSlot = if (topKeyboardButton) 1 else 0
+                                )
+                            }
                         }
 
                         Buttons(context = this@EngineActivity, containerWidth = containerWidth, containerHeight = containerHeight)
@@ -1130,6 +1151,13 @@ class EngineActivity : SDLActivity() {
          * limiter's own duration is pinned to the cap and cannot show headroom).
          */
         @JvmStatic external fun getCompanionFrameTimes(): FloatArray?
+
+        /**
+         * The 10 quick slots as text, one "index|type|name|icon" line each, for the Single Screen
+         * quick slot bar. PULLED when the bar opens: that profile has no companion line sink. Built
+         * natively by companion-quickkeys-snapshot.patch; empty before a game is loaded.
+         */
+        @JvmStatic external fun getCompanionQuickKeys(): String?
 
         @JvmStatic external fun setCompanionHudHms(on: Boolean)
         @JvmStatic external fun setCompanionHudEquipped(on: Boolean)

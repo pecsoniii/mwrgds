@@ -198,6 +198,12 @@ object GameFilesPreferences {
     // applyTunedPerformanceSettings(). 0 / absent means never applied. See TUNED_PERF_SETTINGS_VERSION.
     val TUNED_PERF_SETTINGS_KEY = intPreferencesKey("tuned_perf_settings_version")
 
+    // RG DS: the chosen PerformanceMode id, and the "<id>@<table version>" last written into
+    // settings.cfg and openmw.cfg. Two keys, because a mode picked during play waits for the next
+    // start. In this store because it lives beside the files it describes and survives a reinstall.
+    val PERFORMANCE_MODE_KEY = stringPreferencesKey("performance_mode")
+    val PERFORMANCE_MODE_APPLIED_KEY = stringPreferencesKey("performance_mode_applied")
+
     // Mouse Settings
     val OFFSET_X_MOUSE = floatPreferencesKey("offset_x_mouse")
     val OFFSET_Y_MOUSE = floatPreferencesKey("offset_y_mouse")
@@ -639,6 +645,21 @@ object GameFilesPreferences {
         context.dataStore.edit { preferences ->
             preferences[RESOLUTION_TIER_KEY] = targetHeight
         }
+    }
+
+    /** Chosen performance mode id, or null while the player has never picked one. */
+    fun loadPerformanceMode(context: Context): Flow<String?> =
+        context.prefsData.map { it[PERFORMANCE_MODE_KEY] }
+
+    suspend fun savePerformanceMode(context: Context, id: String) {
+        context.dataStore.edit { it[PERFORMANCE_MODE_KEY] = id }
+    }
+
+    fun loadAppliedPerformanceMode(context: Context): Flow<String?> =
+        context.prefsData.map { it[PERFORMANCE_MODE_APPLIED_KEY] }
+
+    suspend fun saveAppliedPerformanceMode(context: Context, stamp: String) {
+        context.dataStore.edit { it[PERFORMANCE_MODE_APPLIED_KEY] = stamp }
     }
 
     /** The GUI scaling factor as it applies at Native, or null if never seeded. See

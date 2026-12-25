@@ -1,0 +1,44 @@
+name: RG DS APK
+on:
+  push:
+    branches: [rgds-performance-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  STOCK_URL: https://github.com/SergeShack/OpenMW-DS/releases/download/v1.4.6/openmw-ds-duolite-1.4.6.apk
+  STOCK_SHA: 1274a8b7737aafbcae7a44b4c48880cc3ba302ed314b0b78d1aa7ffc0f9bfe79
+  # The stock engine plus this fork's 3D map hooks, kept as a release file because of its size.
+  ENGINE_TAG: rgds-engine-1.4.6
+  ENGINE_SHA: 003686a3f739efa53397b89d9ededbb75745c48c3328fe02bb105e84b7691c2d
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Fetch and check the engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/in" && cd "$RUNNER_TEMP/in"
+          curl -fsSL -o stock.apk "$STOCK_URL"
+          gh release download "$ENGINE_TAG" -R "$GITHUB_REPOSITORY" -p libopenmw.so
+          echo "$STOCK_SHA  stock.apk" | sha256sum -c
+          echo "$ENGINE_SHA  libopenmw.so" | sha256sum -c
+      - name: Test and build
+        run: |
+          sh ./gradlew --no-daemon :app:testDebugUnitTest --tests 'org.openmw.performance.*' :app:assembleDebug \
+            -PprebuiltEngineApk="$RUNNER_TEMP/in/stock.apk" \
+            -Pmap3dNativeLibrary="$RUNNER_TEMP/in/libopenmw.so" -Pmap3dNativeSha256="$ENGINE_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rgds-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

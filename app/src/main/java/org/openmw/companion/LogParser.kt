@@ -458,7 +458,9 @@ object LogParser {
             encumbrance = if (o.has("encumbrance"))
                 Dynamic(o.optDouble("encumbrance", 0.0).toFloat(), o.optDouble("capacity", 0.0).toFloat())
             else current.encumbrance,
-            lastUpdateMs = System.currentTimeMillis()
+            // Only "has any data arrived" is ever read from this. A new time on every line made each
+            // state unequal to the last, so the whole screen recomposed ten times a second while idle.
+            lastUpdateMs = if (current.hasData) current.lastUpdateMs else System.currentTimeMillis()
         )
     }
 

@@ -26,6 +26,7 @@ if (keystorePropertiesFile.exists()) {
 // render time, and the GitHub release TAG carries one (`v0.8.0`), so anything comparing the two
 // must strip it. Bump this one line per release.
 // ---------------------------------------------------------------------------------------------
+
 val releaseVersion = "1.4.6"
 
 // Derive the OS-facing versionCode from `releaseVersion` rather than hand-maintaining a second
@@ -317,6 +318,9 @@ android {
         }
         debug {
             signingConfig = signingConfigs.getByName("debug")
+            // A debuggable app runs its Compose code interpreted, which cost the RG DS bottom screen a
+            // third of a CPU core. Code shrinking stays off: the engine calls into Kotlin by name.
+            if (prebuiltEngineMode) isDebuggable = false
             /*isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true

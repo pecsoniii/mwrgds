@@ -70,16 +70,21 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.zIndex
 import androidx.compose.runtime.Composable
@@ -160,12 +165,17 @@ import android.view.KeyEvent
 import androidx.compose.ui.graphics.ImageBitmap
 import org.openmw.Constants
 import org.openmw.EngineActivity
+import org.openmw.performance.PerformanceMode
+import org.openmw.performance.PerformanceModes
 import org.openmw.ui.page.mod.tamrielDataEnabledInConfig
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.openmw.utils.DisplayRoles
+import org.openmw.ui.overlay.CornerOverlayButton
+import org.openmw.ui.view.readGuiScalingFromConfig
+import org.openmw.ui.view.readGameResolutionFromConfig
 import org.openmw.utils.GameFilesPreferences
 import java.io.File
 import java.nio.ByteBuffer
@@ -463,28 +473,25 @@ private val LocalGameFont = compositionLocalOf<FontFamily?> { null }
 @Composable
 private fun ProvideCompanionFont(content: @Composable () -> Unit) {
     val vanillaFont by UiPreferences.vanillaFontFlow().collectAsState()
+    val textSize by UiPreferences.textSizeFlow().collectAsState()
     val context = LocalContext.current
     // Only touched when the option is on, so the default install never reads the asset. A single
     // CompositionLocal read per text site is also far cheaper than collecting the pref flow at
     // each of the ~320 of them.
     val family = if (vanillaFont) remember(context) { loadGameFont(context) } else null
 
-    if (family == null) {
-        // Off (or the asset failed to load): provide nothing but the null font, so sizing is
-        // byte-for-byte what it was before this option existed.
-        CompositionLocalProvider(LocalGameFont provides family, content = content)
-        return
-    }
-
-    // Scale every `.sp` in one place via the density's fontScale — see [GAME_FONT_SIZE_SCALE].
-    // fontScale is the right lever precisely because it is text-only: `.dp` conversions read
-    // `density`, which is left untouched, so panels, icons and paddings keep their exact sizes and
-    // only the glyphs grow. `lineHeight` is also in sp, so line spacing scales with the text
-    // instead of leaving it cramped.
+    // Scale every `.sp` in one place via the density's fontScale: the game font's own correction
+    // (see [GAME_FONT_SIZE_SCALE]) times the player's Text size setting. fontScale is the right
+    // lever precisely because it is text-only: `.dp` conversions read `density`, which is left
+    // untouched, so panels, icons and paddings keep their exact sizes and only the glyphs grow.
+    // `lineHeight` is also in sp, so line spacing scales with the text instead of leaving it
+    // cramped. With the game font off and Text size at 100% this is 1.0, so sizing is
+    // byte-for-byte what it was before either option existed.
+    val scale = (if (family != null) GAME_FONT_SIZE_SCALE else 1f) * textSize
     val density = LocalDensity.current
     CompositionLocalProvider(
         LocalGameFont provides family,
-        LocalDensity provides Density(density.density, density.fontScale * GAME_FONT_SIZE_SCALE),
+        LocalDensity provides Density(density.density, density.fontScale * scale),
         content = content
     )
 }
@@ -546,8 +553,9 @@ private val ICON_CACHE_DIR by lazy {
     File("${Constants.USER_FILE_STORAGE}/companion_icons").also { it.mkdirs() }
 }
 
-// Fraction of a single cell segment visible across the short canvas axis.
-// 0.25 = tight zoom (25% of cell visible); increase toward 1.0 to zoom out.
+// Fraction of a single cell segment visible across the short canvas axis, at pinch zoom 1.0.
+// 0.25 = tight zoom (25% of cell visible). The player's pinch multiplies this (MINIMAP_ZOOM_RANGE);
+// the DS map's local default zoom is derived from this constant, NOT from the pinch.
 private const val MINIMAP_CROP_FRACTION = 0.25f
 
 // How long a tapped door-marker's name bubble stays before auto-dismissing (ms). Tweakable;
@@ -1199,6 +1207,11 @@ fun CompanionScreen() {
 @Composable
 private fun CompanionScreenContent() {
     val state by GameStateRepository.state.collectAsState()
+    // Forget the minimap's interior zoom the moment the player is anywhere else. Done HERE, at the
+    // root, rather than in MapPanel: MapPanel is only composed on the HUD tab, so a door taken
+    // while another tab is showing would go unseen there. See [MinimapInteriorZoom].
+    val currentInterior = if (state.cellIsExterior) null else state.cell
+    LaunchedEffect(currentInterior) { MinimapInteriorZoom.forgetUnless(currentInterior) }
     var tab by remember { mutableStateOf(Tab.HUD) }
     LaunchedEffect(tab) { RgdsControls.setGameplayTab(tab == Tab.HUD) }
     // Dismiss the item info popup when the tab changes so it never lingers over another screen.
@@ -1963,7 +1976,10 @@ private fun DialogueConversationOverlay(
     // TOP mode: put the disposition bar in the name title bar (right side, ~aligned with the
     // right column below) and shrink the Goodbye button, freeing vertical room in the shorter
     // panel. false (BOTTOM) keeps the original layout (disposition at the top of the right column).
-    compactLayout: Boolean = false
+    compactLayout: Boolean = false,
+    // Applied to the NPC name title bar. The top-screen host passes the [MovableTopPanel] drag
+    // handle here, so the title bar is what moves the window, as in vanilla.
+    titleBarModifier: Modifier = Modifier
 ) {
     // Persuasion popup open-state is a shared repo flow (the popup is hosted separately by its own
     // Screen Layout location). While open, the topic/service list here is dimmed + inert.
@@ -1986,7 +2002,8 @@ private fun DialogueConversationOverlay(
                     // Name on the left; disposition bar on the right (~35% width so it sits roughly
                     // above the right column, same horizontal location it occupied there before).
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.fillMaxWidth().then(titleBarModifier)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
@@ -2009,7 +2026,8 @@ private fun DialogueConversationOverlay(
                         npcName,
                         color = BronzeLight, fontSize = 14.sp,
                         fontFamily = MwDisplay, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)
+                        modifier = Modifier.fillMaxWidth().then(titleBarModifier)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
                     )
                 }
                 Box(Modifier.fillMaxWidth().height(2.dp).background(Bronze))
@@ -2045,6 +2063,129 @@ private fun DialogueConversationOverlay(
     }
 }
 
+/** Default height of the TOP-layout conversation panel, as a fraction of the screen above its inset. */
+private const val CONVERSATION_TOP_HEIGHT = 0.48f
+/** Default height of the SPLIT-layout history box, as a fraction of the screen above its inset. */
+private const val CONVERSATION_SPLIT_HEIGHT = 0.51f
+/** Smallest a movable top-screen panel can be resized to: about the width of a few topics and the
+ *  height of the title bar plus three lines of history, so it can never shrink to nothing. */
+private val MOVABLE_PANEL_MIN_WIDTH = 220.dp
+private val MOVABLE_PANEL_MIN_HEIGHT = 110.dp
+/** The resize grip's touch size. It is centred ON the panel's bottom-right corner, so only a
+ *  quarter of it overlaps the panel and it stays clear of the Goodbye button in that corner. */
+private val MOVABLE_PANEL_GRIP = 34.dp
+
+/** The fixed layout the top-screen conversation panels always had, as a [PanelRect]: full width
+ *  inside [insetPx], bottom-anchored, [heightFraction] of the height above the bottom inset. */
+private fun defaultBottomPanelRect(w: Float, h: Float, insetPx: Float, heightFraction: Float): PanelRect {
+    val panelW = w - 2f * insetPx
+    val panelH = (h - insetPx) * heightFraction
+    return PanelRect(insetPx / w, (h - insetPx - panelH) / h, panelW / w, panelH / h)
+}
+
+/**
+ * A top-screen panel the player can MOVE (drag the title bar, which [content] attaches the given
+ * modifier to) and RESIZE (drag the grip on its bottom-right corner), like vanilla Morrowind's
+ * windows. Issue #16: players wanted the conversation beside the NPC rather than across them.
+ *
+ * Until the player moves it the panel sits at [defaultRect], so an untouched install looks exactly
+ * as it did before this existed. The layout is saved per [location] when a drag ENDS (not per
+ * frame), as fractions of the window, and reset from DS Settings > Top Display.
+ *
+ * Every rect is clamped on the way in, saved ones included, so a layout saved on a different
+ * resolution or before the minimum size changed can never put the panel off screen.
+ * Touch only: controller players keep the default or whatever was set by touch, as in vanilla,
+ * where moving a window needs the mouse.
+ */
+@Composable
+private fun MovableTopPanel(
+    location: ConversationLocation,
+    defaultRect: (w: Float, h: Float) -> PanelRect,
+    content: @Composable (titleDrag: Modifier) -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val saved by UiPreferences.conversationRectFlow(location).collectAsState()
+    // The rect while a drag is under way; null otherwise.
+    var live by remember { mutableStateOf<PanelRect?>(null) }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val w = constraints.maxWidth.toFloat()
+        val h = constraints.maxHeight.toFloat()
+        if (w <= 0f || h <= 0f) return@BoxWithConstraints
+        val minW = (with(density) { MOVABLE_PANEL_MIN_WIDTH.toPx() } / w).coerceAtMost(1f)
+        val minH = (with(density) { MOVABLE_PANEL_MIN_HEIGHT.toPx() } / h).coerceAtMost(1f)
+
+        // Moving keeps the size and slides the panel back inside; resizing keeps the top-left
+        // corner and caps the size at the screen edge.
+        fun clampMove(r: PanelRect): PanelRect {
+            val rw = r.w.coerceIn(minW, 1f)
+            val rh = r.h.coerceIn(minH, 1f)
+            return PanelRect(r.x.coerceIn(0f, 1f - rw), r.y.coerceIn(0f, 1f - rh), rw, rh)
+        }
+        fun clampResize(r: PanelRect): PanelRect =
+            r.copy(w = r.w.coerceIn(minW, maxOf(minW, 1f - r.x)), h = r.h.coerceIn(minH, maxOf(minH, 1f - r.y)))
+
+        val rect = live ?: clampMove(saved ?: defaultRect(w, h))
+        val current by rememberUpdatedState(rect)
+        val commit: () -> Unit = {
+            live?.let { UiPreferences.setConversationRect(context, location, it) }
+            live = null
+        }
+
+        val titleDrag = Modifier.pointerInput(w, h) {
+            detectDragGestures(onDragEnd = commit, onDragCancel = commit) { change, drag ->
+                change.consume()
+                val r = current
+                live = clampMove(r.copy(x = r.x + drag.x / w, y = r.y + drag.y / h))
+            }
+        }
+
+        Box(
+            Modifier
+                .offset { IntOffset((rect.x * w).roundToInt(), (rect.y * h).roundToInt()) }
+                .size(with(density) { (rect.w * w).toDp() }, with(density) { (rect.h * h).toDp() })
+        ) {
+            content(titleDrag)
+        }
+
+        // The resize grip, centred on the bottom-right corner. Declared after the panel so it is
+        // on top and takes the touch where the two overlap.
+        val gripPx = with(density) { MOVABLE_PANEL_GRIP.toPx() }
+        Box(
+            Modifier
+                .offset {
+                    IntOffset(
+                        ((rect.x + rect.w) * w - gripPx / 2f).roundToInt(),
+                        ((rect.y + rect.h) * h - gripPx / 2f).roundToInt()
+                    )
+                }
+                .size(MOVABLE_PANEL_GRIP)
+                .pointerInput(w, h) {
+                    detectDragGestures(onDragEnd = commit, onDragCancel = commit) { change, drag ->
+                        change.consume()
+                        val r = current
+                        live = clampResize(r.copy(w = r.w + drag.x / w, h = r.h + drag.y / h))
+                    }
+                }
+        ) {
+            // Three short diagonal strokes in the quarter that overlaps the panel: the usual
+            // "drag this corner" mark, in the panel's own bronze so it reads as part of the frame.
+            Canvas(Modifier.fillMaxSize()) {
+                val c = size.width / 2f
+                val stroke = 2.dp.toPx()
+                listOf(0.18f, 0.32f, 0.46f).forEach { f ->
+                    val d = size.width * f
+                    // The panel is up and to the left of the corner (the grip's centre), so the
+                    // strokes run across that quarter, parallel to the corner's diagonal.
+                    val inset = 4.dp.toPx()
+                    drawLine(BronzeLight, Offset(c - d, c - inset), Offset(c - inset, c - d), stroke)
+                }
+            }
+        }
+    }
+}
+
 /**
  * TOP-screen conversation overlay (Display 0). Hosted by [org.openmw.EngineActivity] in a
  * WindowManager panel window while a conversation is active AND the Conversation location is
@@ -2063,6 +2204,8 @@ fun ConversationHistoryOverlay() {
     // Collected here (not just in the TOP branch) so the SPLIT read-only history below
     // can also retroactively highlight newly-introduced topics.
     val topics by GameStateRepository.dialogueTopics.collectAsState()
+    // The 12dp inset both layouts' default positions keep from the screen edges.
+    val insetPx = with(LocalDensity.current) { 12.dp.toPx() }
 
     if (location == ConversationLocation.TOP) {
         // Full interactive conversation on the top screen (bottom screen is scrim-only).
@@ -2071,20 +2214,26 @@ fun ConversationHistoryOverlay() {
         val disposition by GameStateRepository.dialogueDisposition.collectAsState()
         val persuadeAvailable by GameStateRepository.dialoguePersuadeAvailable.collectAsState()
 
-        Box(Modifier.fillMaxSize()) {
+        // Movable and resizable (issue #16). Its DEFAULT, used until the player moves it, is the
+        // fixed layout it always had: full width inside a 12dp inset, bottom-anchored, 48% height
+        // (~60% of the old 0.70, then +15% to fit more topics).
+        MovableTopPanel(
+            location = ConversationLocation.TOP,
+            defaultRect = { w, h -> defaultBottomPanelRect(w, h, insetPx, CONVERSATION_TOP_HEIGHT) }
+        ) { titleDrag ->
             DialogueConversationOverlay(
                 npcName = npcName, history = history, topics = topics, services = services,
                 choices = choices, disposition = disposition,
                 persuadeAvailable = persuadeAvailable,
-                panelAlignment = Alignment.BottomCenter,
-                // Full width within the 12dp padding → sides sit the same 12dp from the screen edge
-                // as the bottom does (null = fillMaxWidth, no centred fraction).
+                // The panel fills the MovableTopPanel box, which does the sizing and placement.
+                panelAlignment = Alignment.TopStart,
                 panelWidthFraction = null,
-                panelHeightFraction = 0.48f,  // ~60% of the old 0.70, then +15% to fit more topics
-                panelPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                panelHeightFraction = null,
+                panelPadding = PaddingValues(0.dp),
                 // TOP compact layout: disposition moves into the name bar and the Goodbye button
                 // shrinks, reclaiming vertical space for topics in the shorter panel.
-                compactLayout = true
+                compactLayout = true,
+                titleBarModifier = titleDrag
             )
         }
         return
@@ -2094,19 +2243,17 @@ fun ConversationHistoryOverlay() {
     // choice question renders inline here (with the conversation), controller-navigable — the
     // controls live on the bottom screen but the choices live with the text, matching vanilla.
     val choices by GameStateRepository.dialogueChoices.collectAsState()
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-        contentAlignment = Alignment.BottomCenter
-    ) {
+    // Movable and resizable (issue #16), saved separately from TOP. Its DEFAULT is the fixed layout
+    // it always had: full width inside the 12dp inset (the SAME width TOP uses, so switching
+    // Conversation location doesn't resize it; was 0.75 until Aug 20 2026), bottom-anchored, 51%
+    // height (~10% taller than the previous 0.46).
+    MovableTopPanel(
+        location = ConversationLocation.SPLIT,
+        defaultRect = { w, h -> defaultBottomPanelRect(w, h, insetPx, CONVERSATION_SPLIT_HEIGHT) }
+    ) { titleDrag ->
         Column(
             modifier = Modifier
-                // Full width inside the 12dp inset — the SAME width TOP mode uses (which passes
-                // panelWidthFraction = null), so switching Conversation location doesn't resize the
-                // history box. Was 0.75f (~25% narrower) until Aug 20 2026.
-                .fillMaxWidth()
-                .fillMaxHeight(0.51f)            // ~10% taller than the previous 0.46
+                .fillMaxSize()
                 .adaptiveDimTint()
                 .clip(RoundedCornerShape(3.dp))
                 // Hand-rolled rather than mwPanel() (different width/height), so it must apply the
@@ -2117,7 +2264,8 @@ fun ConversationHistoryOverlay() {
         ) {
             if (npcName.isNotEmpty()) {
                 Box(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.fillMaxWidth().then(titleDrag)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -2142,6 +2290,175 @@ fun ConversationHistoryOverlay() {
                 choicesHorizontal = true
             )
         }
+    }
+}
+
+/** ESM::QuickKeys::Type values, as the engine snapshot reports them. */
+private const val QUICK_KEY_UNASSIGNED = 3
+
+/** One quick slot from the engine's snapshot ([EngineActivity.getCompanionQuickKeys]). */
+private data class QuickSlot(val index: Int, val type: Int, val name: String, val icon: String) {
+    val assigned: Boolean get() = type != QUICK_KEY_UNASSIGNED
+}
+
+/** Parse the snapshot: one "index|type|name|icon" line per slot. Malformed lines are skipped. */
+private fun parseQuickSlots(snapshot: String?): List<QuickSlot> =
+    snapshot.orEmpty().lineSequence().mapNotNull { line ->
+        val p = line.split('|')
+        val index = p.getOrNull(0)?.toIntOrNull() ?: return@mapNotNull null
+        QuickSlot(index, p.getOrNull(1)?.toIntOrNull() ?: QUICK_KEY_UNASSIGNED, p.getOrNull(2).orEmpty(), p.getOrNull(3).orEmpty())
+    }.toList()
+
+/** The key that uses quick slot [index]: 1-9 for slots 1-9 and 0 for slot 10, OpenMW's defaults
+ *  for A_QuickKey1..10. A player who rebinds those keys breaks this, as with the F-key row. */
+private fun quickSlotKeyCode(index: Int): Int =
+    if (index == 10) KeyEvent.KEYCODE_0 else KeyEvent.KEYCODE_0 + index
+
+/**
+ * The top-screen quick slot button (issue #15) and the row it toggles. ALWAYS drawn on the Single
+ * Screen profile; opt-in on two-screen profiles (Controls > Quick slot button). [buttonSlot] places
+ * the button in the menu corner (0) or beside the keyboard button there (1). A quick slot button that toggles
+ * a row of the 10 quick slots along the bottom of the screen, between the vanilla HUD's equipped
+ * magic box and its active effects. Tapping a slot uses it, exactly as pressing its number key
+ * would; the Edit cell at the end opens OpenMW's own quick keys menu (F1) to assign them. The row
+ * stays up until the button is tapped again, like a hotbar.
+ *
+ * The slots come from a PULL ([EngineActivity.getCompanionQuickKeys], built natively by
+ * companion-quickkeys-snapshot.patch), re-read every [QUICK_SLOT_REFRESH_MS] while the row is up so
+ * an edit made in the F1 menu shows without reopening it. Not from GameStateRepository: this profile
+ * installs no companion line sink, so nothing is ever pushed to it here. The icons still come
+ * through [rememberItemIcon], whose extraction JNI does not depend on that sink.
+ */
+// Same opt-in as the FPS overlay's read of EngineActivity's statics, which needs it for the same reason.
+@OptIn(InternalCoroutinesApi::class)
+@Composable
+fun TopScreenQuickSlots(context: Context, buttonSlot: Int) {
+    var visible by remember { mutableStateOf(false) }
+    var slots by remember { mutableStateOf<List<QuickSlot>>(emptyList()) }
+
+    CornerOverlayButton(
+        context = context,
+        iconRes = R.drawable.apps_24dp,
+        contentDescription = "Quick slots",
+        slot = buttonSlot
+    ) { visible = !visible }
+
+    if (!visible) return
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            // Plain try/catch: an UnsatisfiedLinkError (native side older than this build) leaves
+            // the row empty instead of crashing the overlay, and CancellationException must not be
+            // swallowed, which runCatching would.
+            val snapshot = try { EngineActivity.getCompanionQuickKeys() } catch (e: UnsatisfiedLinkError) { null }
+            slots = parseQuickSlots(snapshot)
+            delay(QUICK_SLOT_REFRESH_MS)
+        }
+    }
+
+    QuickSlotRow(
+        slots = slots,
+        onUse = { slot -> injectNativeKey(quickSlotKeyCode(slot.index)) },
+        onEdit = { injectNativeKey(KeyEvent.KEYCODE_F1) }
+    )
+}
+
+/** How often the visible quick slot row re-reads the engine snapshot (ms). */
+private const val QUICK_SLOT_REFRESH_MS = 1000L
+
+// The vanilla HUD (openmw_hud.layout) in MyGUI LOGICAL units, which the row is placed in so it lines
+// up with the HUD at any resolution. The HUD is anchored bottom-left: the spell box sits at x 122,
+// the sneak icon (shown only while sneaking) at x 162, both 36 wide. The row starts past the sneak
+// spot so it never covers it. Its bottom lines up with the bottom of the MINIMAP box (y 123 + 65 =
+// 188 of 200, so 12 above the edge), the developer's choice over the weapon/spell boxes' 18.
+private const val HUD_QUICK_ROW_LEFT = 202f
+private const val HUD_QUICK_ROW_BOTTOM = 12f
+// Cells are 1.25x the HUD boxes' size (36), tuned on device: 30 and 36 were too small for a
+// finger, 54 too big. Bottom-aligned with the boxes, so they stand a little taller. The row reaches
+// ~737 of a 960 canvas, leaving room for ~7 active effects before the right-anchored effects box
+// meets it.
+private const val HUD_QUICK_SLOT_SIZE = 45f
+private const val HUD_QUICK_SLOT_GAP = 4f
+/** The logical canvas when settings.cfg cannot be read: this app's 1080p at scaling 2.0. */
+private const val HUD_FALLBACK_CANVAS_W = 960f
+private const val HUD_FALLBACK_CANVAS_H = 540f
+
+@Composable
+private fun QuickSlotRow(
+    slots: List<QuickSlot>,
+    onUse: (QuickSlot) -> Unit,
+    onEdit: () -> Unit
+) {
+    // MyGUI's logical canvas is resolution / scaling factor, stretched over the whole screen, so
+    // logical units convert to pixels by the screen size over that canvas. Read once per showing.
+    val canvas = remember {
+        val res = readGameResolutionFromConfig()
+        val scaling = readGuiScalingFromConfig()
+        if (res != null && scaling != null)
+            Size(res.first / scaling, res.second / scaling)
+        else
+            Size(HUD_FALLBACK_CANVAS_W, HUD_FALLBACK_CANVAS_H)
+    }
+    val density = LocalDensity.current
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val fx = constraints.maxWidth / canvas.width
+        val fy = constraints.maxHeight / canvas.height
+        // Square cells sized on the vertical scale, as MyGUI keeps HUD boxes square.
+        val cell = with(density) { (HUD_QUICK_SLOT_SIZE * fy).toDp() }
+        val gap = with(density) { (HUD_QUICK_SLOT_GAP * fx).toDp() }
+        val left = with(density) { (HUD_QUICK_ROW_LEFT * fx).toDp() }
+        val bottom = with(density) { (HUD_QUICK_ROW_BOTTOM * fy).toDp() }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = left, bottom = bottom),
+            horizontalArrangement = Arrangement.spacedBy(gap)
+        ) {
+            slots.forEach { slot -> QuickSlotCell(slot, cell) { onUse(slot) } }
+            QuickSlotEditCell(cell, onEdit)
+        }
+    }
+}
+
+@Composable
+private fun QuickSlotCell(slot: QuickSlot, size: Dp, onUse: () -> Unit) {
+    val icon = rememberItemIcon(slot.icon)
+    Box(
+        modifier = Modifier
+            .size(size)
+            .background(Color.Black.copy(alpha = 0.55f))
+            .border(1.dp, if (slot.assigned) BronzeLight else BronzeDark)
+            // An empty slot does nothing in the game either, so it is not a target here.
+            .then(if (slot.assigned) Modifier.clickable(onClick = onUse) else Modifier),
+        contentAlignment = Alignment.Center
+    ) {
+        if (icon != null) {
+            Image(icon, contentDescription = slot.name, modifier = Modifier.fillMaxSize(0.8f))
+        }
+        // The slot's number, as on the key it stands for (slot 10 is the 0 key).
+        Text(
+            if (slot.index == 10) "0" else slot.index.toString(),
+            color = if (slot.assigned) Bone else BoneDim,
+            fontSize = if (icon == null) 15.sp else 10.sp,
+            fontFamily = MwData,
+            modifier = if (icon == null) Modifier else Modifier.align(Alignment.TopStart).padding(1.dp)
+        )
+    }
+}
+
+@Composable
+private fun QuickSlotEditCell(size: Dp, onEdit: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .background(Color.Black.copy(alpha = 0.55f))
+            .border(1.dp, BronzeDark)
+            .clickable(onClick = onEdit),
+        contentAlignment = Alignment.Center
+    ) {
+        Text("Edit", color = BronzeLight, fontSize = 12.sp, fontFamily = MwData)
     }
 }
 
@@ -14020,6 +14337,30 @@ internal fun HudMapLayer(
     // Map panel size in px, captured from the Box (== the fillMaxSize Canvas) so the name-bubble
     // overlay can run the same markerScreenPos transform the Canvas draw uses.
     var mapBoxSize by remember { mutableStateOf(IntSize.Zero) }
+    // Pinch zoom (a multiplier on MINIMAP_CROP_FRACTION's view). EXTERIOR and INTERIOR are kept
+    // apart: outdoors uses the persisted pref; indoors uses [MinimapInteriorZoom], which starts at
+    // the default in every newly entered interior (interiors range from a shack to a dungeon, so a
+    // zoom chosen in one rarely suits the next, and a wide outdoor zoom carried inside showed a
+    // tiny room lost in black). Either way the live pinch value wins while a gesture is under way;
+    // the result is stored once when the fingers lift, not per frame.
+    // RG DS: the + / - buttons (RgdsControls.mapZoom, passed in as [zoom]) own the zoom level, indoors and
+    // out. A pinch is a live override on top of it; on release it is snapped to the nearest button
+    // level and stored through RgdsControls, so the buttons and the pinch always agree.
+    val interiorCell = if (state.cellIsExterior) null else state.cell
+    val baseMapZoom = zoom
+    var pinchMapZoom by remember { mutableStateOf<Float?>(null) }
+    val mapZoom = pinchMapZoom ?: baseMapZoom
+    // The pinch detector is keyed on Unit, so it reads these through updated-state holders.
+    val currentBaseMapZoom by rememberUpdatedState(baseMapZoom)
+    val currentInteriorCell by rememberUpdatedState(interiorCell)
+    // Two-finger pan, in CELLS (screen shift of the map content = mapPan * cellPx), so zooming keeps
+    // the same spot in view. Clamped by [clampMinimapPan] to the map data the engine has loaded.
+    // Session-only, not persisted: the map is a player-centred HUD, so leaving the HUD tab or
+    // changing interior recentres it rather than keeping the player off-centre indefinitely.
+    var mapPan by remember { mutableStateOf(Offset.Zero) }
+    LaunchedEffect(state.cellIsExterior, if (state.cellIsExterior) "" else state.cell) {
+        mapPan = Offset.Zero
+    }
     // Auto-dismiss the door-marker name bubble after DOOR_MARKER_POPUP_MS. Keyed on selectedMarker,
     // so tapping a DIFFERENT marker restarts the timer for it, and closing it (tap-elsewhere / re-tap)
     // cancels the pending dismiss (the null-key branch does nothing). Same LaunchedEffect+delay pattern
@@ -14050,7 +14391,7 @@ internal fun HudMapLayer(
         Canvas(
             Modifier
                 .fillMaxSize()
-                .pointerInput(doorMarkers, state.pos, markerAngle, markerCX, markerCY, splashVisible, mapReady, zoom) {
+                .pointerInput(doorMarkers, state.pos, markerAngle, markerCX, markerCY, splashVisible, mapReady, mapZoom, mapPan) {
                     detectTapGestures { tap ->
                         if (splashVisible) return@detectTapGestures
                         val w = size.width.toFloat(); val h = size.height.toFloat()
@@ -14059,7 +14400,7 @@ internal fun HudMapLayer(
                         val hit = doorMarkers
                             .map { m ->
                                 m to markerScreenPos(m.worldX, m.worldY, state.pos.x, state.pos.y,
-                                    markerAngle, markerCX, markerCY, w, h, zoom)
+                                    markerAngle, markerCX, markerCY, w, h, mapZoom, mapPan)
                             }
                             .filter { (_, p) -> (p - tap).getDistance() <= hitR }
                             .minByOrNull { (_, p) -> (p - tap).getDistance() }
@@ -14079,14 +14420,78 @@ internal fun HudMapLayer(
                         // rather than opening the map, which would wedge the game during char-gen.
                     }
                 }
+                // PINCH ZOOM + TWO-FINGER PAN. Its own detector, keyed on Unit: the tap detector above restarts
+                // whenever state.pos changes (several times a second while walking), which would
+                // cut a pinch off mid-gesture if the two shared one.
+                //
+                // The tap conflict is settled by CONSUMPTION, on the Initial pass so it lands before
+                // the tap detector's Main pass whatever their order in this chain: the moment a
+                // second finger is down every change is consumed, and detectTapGestures cancels on a
+                // consumed change. So a pinch can never end as a tap and open the world map, while a
+                // one-finger tap never meets this handler's consume and behaves exactly as before.
+                //
+                // A TWO-FINGER TAP (two fingers down, neither moved past touch slop, all up within
+                // the long-press timeout) resets the view: recentred and back to the default zoom.
+                // Zoom and pan only start once a finger has moved past slop, which is what lets a
+                // tap be told apart from the start of a pinch, and keeps a still pinch from jittering.
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val downPositions = mutableMapOf(firstDown.id to firstDown.position)
+                        var maxPointers = 1
+                        var moved = false
+                        var lastUptime = firstDown.uptimeMillis
+                        var zoom: Float? = null
+                        do {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            event.changes.forEach { c ->
+                                if (c.changedToDownIgnoreConsumed()) downPositions[c.id] = c.position
+                                val start = downPositions[c.id]
+                                if (start != null && (c.position - start).getDistance() > viewConfiguration.touchSlop)
+                                    moved = true
+                                lastUptime = maxOf(lastUptime, c.uptimeMillis)
+                            }
+                            val pressed = event.changes.count { it.pressed }
+                            maxPointers = maxOf(maxPointers, pressed)
+                            if (pressed >= 2) {
+                                if (moved) {
+                                    val start = zoom ?: currentBaseMapZoom
+                                    val z = (start * event.calculateZoom()).coerceIn(MINIMAP_ZOOM_RANGE)
+                                    zoom = z
+                                    pinchMapZoom = z
+                                    // Pan is applied after the zoom and re-clamped every frame, so
+                                    // zooming OUT also pulls an off-centre view back inside the data.
+                                    val w = size.width.toFloat(); val h = size.height.toFloat()
+                                    val cellPx = minOf(w, h) / MINIMAP_CROP_FRACTION * z
+                                    mapPan = clampMinimapPan(mapPan + event.calculatePan() / cellPx, w, h, z)
+                                }
+                                event.changes.forEach { it.consume() }
+                            }
+                        } while (event.changes.any { it.pressed })
+
+                        val twoFingerTap = maxPointers == 2 && !moved &&
+                            lastUptime - firstDown.uptimeMillis < viewConfiguration.longPressTimeoutMillis
+                        val cell = currentInteriorCell
+                        if (twoFingerTap) {
+                            mapPan = Offset.Zero
+                            RgdsControls.zoomMap(-RgdsControls.mapZoomLevel)
+                        } else zoom?.let { z ->
+                            val steps = Math.round(Math.log((z / currentBaseMapZoom).toDouble()) / Math.log(1.25)).toInt()
+                            RgdsControls.zoomMap(steps)
+                        }
+                        pinchMapZoom = null
+                    }
+                }
                 // A drag across the map turns the view. Declared AFTER the tap detector
                 // so it sees each move first; once a finger passes the touch slop it consumes the
                 // moves, which cancels the tap above. A short tap still hits markers or opens the map.
                 .fieldLookDrag(enabled = !splashVisible, onLook = onLook)
         ) {
-            val cx = size.width / 2f
-            val cy = size.height / 2f
-            val cellPx = size.minDimension / MINIMAP_CROP_FRACTION * zoom
+            val cellPx = size.minDimension / MINIMAP_CROP_FRACTION * mapZoom
+            // The player's screen position: the panel centre, shifted by the two-finger pan. The
+            // map, arrow and markers all hang off this, so they move together.
+            val cx = size.width / 2f + mapPan.x * cellPx
+            val cy = size.height / 2f + mapPan.y * cellPx
             // Interior maps are rendered rotated by the cell's NorthMarker angle, so the interior
             // branch adds that angle below; exterior maps are world-aligned (angle 0).
             var arrowDeg = state.rotZ * (180f / Math.PI.toFloat())
@@ -14099,7 +14504,7 @@ internal fun HudMapLayer(
                 val originX = cx - playerU * cellPx
                 val originY = cy - playerV * cellPx
 
-                val reach = (maxOf(size.width, size.height) / cellPx).toInt() + 1
+                val reach = (maxOf(size.width, size.height) / cellPx).toInt() + 2
                 for (dy in -reach..reach) {
                     for (dx in -reach..reach) {
                         val bmp = exteriorMaps[Pair(state.cellGridX + dx, state.cellGridY + dy)] ?: continue
@@ -14151,7 +14556,7 @@ internal fun HudMapLayer(
                 val originX = cx - playerU * cellPx
                 val originY = cy - playerV * cellPx
 
-                val reach = (maxOf(size.width, size.height) / cellPx).toInt() + 1
+                val reach = (maxOf(size.width, size.height) / cellPx).toInt() + 2
                 for (dy in -reach..reach) {
                     for (dx in -reach..reach) {
                         val seg = interiorMaps[Pair(playerSegX + dx, playerSegY + dy)] ?: continue
@@ -14174,7 +14579,7 @@ internal fun HudMapLayer(
                 val half = size.minDimension * 0.028f
                 doorMarkers.forEach { m ->
                     val p = markerScreenPos(m.worldX, m.worldY, state.pos.x, state.pos.y,
-                        markerAngle, markerCX, markerCY, size.width, size.height, zoom)
+                        markerAngle, markerCX, markerCY, size.width, size.height, mapZoom, mapPan)
                     if (p.x < -half || p.x > size.width + half || p.y < -half || p.y > size.height + half)
                         return@forEach
                     val sel = selectedMarker == m
@@ -14222,7 +14627,7 @@ internal fun HudMapLayer(
             val pos = markerScreenPos(
                 marker.worldX, marker.worldY, state.pos.x, state.pos.y,
                 markerAngle, markerCX, markerCY,
-                mapBoxSize.width.toFloat(), mapBoxSize.height.toFloat(), zoom
+                mapBoxSize.width.toFloat(), mapBoxSize.height.toFloat(), mapZoom, mapPan
             )
             Box(
                 Modifier
@@ -14978,10 +15383,11 @@ private fun EquippedDisplayPill(value: String) {
 // Screen position (px, within a wxh canvas) of a world point on the companion minimap, using the
 // SAME transform as the player arrow: player centered, exterior world-aligned or interior rotated by
 // `angle` about (centerX,centerY). angle=0 (with center 0,0) → the identity used for exterior. Shared
-// by the door-marker draw and the tap hit-test so they can never diverge.
+// by the door-marker draw and the tap hit-test so they can never diverge. `zoom` and `pan` are the
+// pinch zoom and two-finger pan, which every caller MUST pass, or markers drift off their doors.
 private fun markerScreenPos(
     worldX: Float, worldY: Float, playerX: Float, playerY: Float,
-    angle: Float, centerX: Float, centerY: Float, w: Float, h: Float, zoom: Float = 1f
+    angle: Float, centerX: Float, centerY: Float, w: Float, h: Float, zoom: Float, pan: Offset
 ): Offset {
     val cellPx = minOf(w, h) / MINIMAP_CROP_FRACTION * zoom
     val ca = cos(angle); val sa = sin(angle)
@@ -14989,7 +15395,43 @@ private fun markerScreenPos(
     val rmy = sa * (worldX - centerX) + ca * (worldY - centerY) + centerY
     val rpx = ca * (playerX - centerX) - sa * (playerY - centerY) + centerX
     val rpy = sa * (playerX - centerX) + ca * (playerY - centerY) + centerY
-    return Offset(w / 2f + (rmx - rpx) / 8192f * cellPx, h / 2f - (rmy - rpy) / 8192f * cellPx)
+    return Offset(
+        w / 2f + pan.x * cellPx + (rmx - rpx) / 8192f * cellPx,
+        h / 2f + pan.y * cellPx - (rmy - rpy) / 8192f * cellPx
+    )
+}
+
+// The minimap's INTERIOR zoom: the interior it was set in, and the zoom. Process-level (not inside
+// MapPanel) so it survives switching tabs, and deliberately NOT persisted. It lasts only while the
+// player stays in that interior: [forgetUnless] runs on every cell change, so leaving and coming
+// BACK starts at the default too. (Matching on the cell alone, without forgetting, restored the old
+// zoom on return, which read as the reset having failed.)
+private object MinimapInteriorZoom {
+    var cell by mutableStateOf<String?>(null)
+    var zoom by mutableStateOf(MINIMAP_ZOOM_DEFAULT)
+
+    fun forgetUnless(currentCell: String?) {
+        if (cell != null && cell != currentCell) {
+            cell = null
+            zoom = MINIMAP_ZOOM_DEFAULT
+        }
+    }
+}
+
+// How far from the player the minimap is guaranteed to have map data, in cells. The engine keeps
+// the 3x3 grid around the player's cell loaded, so even standing on a cell border there is at least
+// one full cell beyond it in every direction.
+private const val MINIMAP_PAN_REACH_CELLS = 1f
+
+// Clamp the two-finger pan (in cells) so the panel's edge never passes [MINIMAP_PAN_REACH_CELLS]
+// from the player, i.e. never runs off the loaded map into black. The allowance is what the view's
+// own half-width leaves of that reach, so it shrinks as you zoom out and reaches 0 on any axis the
+// view already spans in full.
+private fun clampMinimapPan(pan: Offset, w: Float, h: Float, zoom: Float): Offset {
+    val cellPx = minOf(w, h) / MINIMAP_CROP_FRACTION * zoom
+    val maxX = (MINIMAP_PAN_REACH_CELLS - w / 2f / cellPx).coerceAtLeast(0f)
+    val maxY = (MINIMAP_PAN_REACH_CELLS - h / 2f / cellPx).coerceAtLeast(0f)
+    return Offset(pan.x.coerceIn(-maxX, maxX), pan.y.coerceIn(-maxY, maxY))
 }
 
 private fun DrawScope.drawArrow(cx: Float, cy: Float, r: Float, degrees: Float) {
@@ -20605,6 +21047,11 @@ private val DS_CONTROL_GROUPS = listOf(
             ControlEntry("Tap", "The Effects label to see active effects"),
             ControlEntry("Tap", "The map to open the full map"),
             ControlEntry("Tap", "A door marker to see where it leads"),
+            ControlEntry("Pinch", "The map to zoom in or out"),
+            // "Two fingers" rather than "Two-finger drag/tap": ControlChip only has a MIN width, so a
+            // longer label would widen its chip and push that row's text out of the column.
+            ControlEntry("Two fingers", "Drag the map to look around"),
+            ControlEntry("Two fingers", "Tap the map to recentre it and reset the zoom"),
             ControlEntry("Tap", "The Spell or Weapon icon to show its name"),
             ControlEntry("Tap", "A favourite slot to use it"),
             ControlEntry("Long press", "A favourite slot to see more options"),
@@ -20884,6 +21331,7 @@ private fun OptionsCategoryListContent(onOpenPage: (OptionsPage) -> Unit) {
         contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 24.dp)
     ) {
         item { QuickSetRow() }
+        item { PerformanceModeQuickSetRow() }
         item { GameBrightnessQuickSetRow() }
 
         item {
@@ -20986,10 +21434,12 @@ private fun OptionsSubPage(
                     items(HUD_ELEMENTS, key = { it.key }) { HudToggleRow(it) }
                     item { OptionsSubLabel("DS overlays on the top screen") }
                     item { TopPanelOpacityRow() }
+                    item { ConversationWindowRow() }
                 }
 
                 // BOTTOM DISPLAY SETTINGS: how the companion screen itself looks.
                 OptionsPage.BOTTOM_DISPLAY -> {
+                    item { TextSizeRow() }
                     item { UiSoundsRow() }
                     item { OptionsSubLabel("Inventory tab") }
                     item { EquippedInListRow() }
@@ -21011,6 +21461,8 @@ private fun OptionsSubPage(
                     item { ControlsReferenceRow(onOpen = onOpenControls) }
                     item { TouchInputRow() }
                     item { GameCursorRow() }
+                    item { TopKeyboardButtonRow() }
+                    item { TopQuickSlotsButtonRow() }
                     item { InputPairNote() }
                 }
 
@@ -21288,6 +21740,56 @@ private fun QuickSetRow() {
             fontSize = 10.sp,
             fontFamily = MwBody,
             modifier = Modifier.padding(top = 4.dp)
+        )
+        Spacer(Modifier.height(8.dp))
+        Box(Modifier.fillMaxWidth().height(2.dp).background(Bronze))
+    }
+}
+
+/**
+ * RG DS: the performance mode, also reachable during play. The engine reads its settings only when it
+ * starts, so a change made here is stored and used at the next start; the line below the pills says
+ * so whenever the running game and the choice differ.
+ */
+@Composable
+private fun PerformanceModeQuickSetRow() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val chosenFlow = remember(context) { GameFilesPreferences.loadPerformanceMode(context) }
+    val appliedFlow = remember(context) { GameFilesPreferences.loadAppliedPerformanceMode(context) }
+    val chosen = PerformanceMode.of(chosenFlow.collectAsState(initial = null).value)
+    val applied by appliedFlow.collectAsState(initial = null)
+    val waiting = applied != null && applied != PerformanceModes.stamp(chosen)
+
+    Column(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 6.dp)) {
+        Text("Performance", color = Bone, fontSize = 14.sp, fontFamily = MwBody)
+        Text(
+            chosen.summary,
+            color = BoneDim,
+            fontSize = 10.sp,
+            fontFamily = MwBody,
+            lineHeight = 13.sp,
+            modifier = Modifier.padding(top = 1.dp)
+        )
+        Spacer(Modifier.height(6.dp))
+        PerformanceMode.entries.chunked(2).forEach { pair ->
+            Row(
+                Modifier.padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                pair.forEach { mode ->
+                    OptionPill(Modifier.weight(1f), label = mode.label, active = mode == chosen, enabled = true) {
+                        scope.launch { PerformanceModes.choose(context, mode, now = false) }
+                    }
+                }
+            }
+        }
+        Text(
+            if (waiting) "Save and restart the game to use ${chosen.label}."
+            else "A change here is used the next time the game starts.",
+            color = if (waiting) BronzeLight else BoneDim,
+            fontSize = 10.sp,
+            fontFamily = MwBody
         )
         Spacer(Modifier.height(8.dp))
         Box(Modifier.fillMaxWidth().height(2.dp).background(Bronze))
@@ -22360,6 +22862,100 @@ private fun FavMixedRow() {
     }
 }
 
+/**
+ * Text size for everything the companion draws: the bottom screen, the DS overlays on the top
+ * screen and this menu. Applied as a fontScale multiplier in [ProvideCompanionFont], so ONLY text
+ * changes size; panels, icons and spacing stay exactly as laid out (the player's choice, Oct 2026,
+ * over scaling the whole UI, which the fixed 1240x1080 layouts cannot absorb).
+ *
+ * The value is COMMITTED ON RELEASE, not per drag frame. This menu is itself scaled by the setting,
+ * so applying it live would grow the text above the slider and move the slider out from under the
+ * finger mid-drag. The percentage readout follows the drag so the player still sees the number.
+ * Unrelated to OpenMW's own `[GUI] font size`, which sizes the engine's menus and is left alone.
+ */
+@Composable
+private fun TextSizeRow() {
+    val context = LocalContext.current
+    val saved by UiPreferences.textSizeFlow().collectAsState()
+    var dragging by remember { mutableStateOf<Float?>(null) }
+    val shown = dragging ?: saved
+    val ticker = remember { SliderTickThrottle(steps = TEXT_SIZE_SLIDER_STEPS + 1) }
+
+    Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Text size", color = Bone, fontSize = 14.sp, fontFamily = MwBody,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                "${(shown * 100).roundToInt()}%",
+                color = BronzeLight, fontSize = 12.sp, fontFamily = MwData
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            "Size of all OpenMW-DS text, on both screens and in this menu. Applies when you let " +
+                "go. Very large sizes can cut off text in tight spots.",
+            color = BoneDim, fontSize = 11.sp, fontFamily = MwBody
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "${(TEXT_SIZE_RANGE.start * 100).roundToInt()}%",
+                color = BoneDim, fontSize = 11.sp, fontFamily = MwData
+            )
+            Slider(
+                value = shown,
+                onValueChange = { ticker.onValue(it, TEXT_SIZE_RANGE); dragging = it },
+                onValueChangeFinished = {
+                    dragging?.let { UiPreferences.setTextSize(context, it) }
+                    dragging = null
+                },
+                valueRange = TEXT_SIZE_RANGE,
+                steps = TEXT_SIZE_SLIDER_STEPS,
+                colors = SliderDefaults.colors(
+                    thumbColor = BronzeLight,
+                    activeTrackColor = BronzeLight,
+                    inactiveTrackColor = BronzeDark,
+                    activeTickColor = Color.Transparent,
+                    inactiveTickColor = Color.Transparent
+                ),
+                modifier = Modifier.weight(1f).padding(horizontal = 10.dp)
+            )
+            Text(
+                "${(TEXT_SIZE_RANGE.endInclusive * 100).roundToInt()}%",
+                color = BoneDim, fontSize = 11.sp, fontFamily = MwData
+            )
+        }
+        ScopedResetButton("Reset text size") {
+            UiPreferences.setTextSize(context, TEXT_SIZE_DEFAULT)
+        }
+    }
+}
+
+/** Explains the movable top-screen conversation window and puts it back where it started. There is
+ *  nothing to choose here, since the window is moved on the top screen itself; the row exists so
+ *  the gesture can be found and a layout dragged somewhere awkward can always be undone. */
+@Composable
+private fun ConversationWindowRow() {
+    val context = LocalContext.current
+    Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+        Text("Conversation window", color = Bone, fontSize = 14.sp, fontFamily = MwBody)
+        Spacer(Modifier.height(2.dp))
+        Text(
+            "When a conversation is on the top screen, drag its name bar to move it and drag its " +
+                "bottom-right corner to resize it. Each layout remembers its own position.",
+            color = BoneDim, fontSize = 11.sp, fontFamily = MwBody
+        )
+        ScopedResetButton("Reset conversation window") { UiPreferences.resetConversationRects(context) }
+    }
+}
+
+/** Interior notches on the Text size slider: 85% to 125% in 5% steps is 8 intervals, 7 notches. */
+private const val TEXT_SIZE_SLIDER_STEPS = 7
+
 @Composable
 private fun GameBrightnessRow() {
     val context = LocalContext.current
@@ -23284,7 +23880,7 @@ private fun DeveloperActionsPanel() {
         ) { CompanionActions.devAddSpellKit() }
         DevActionButton(
             title = "Active effects",
-            description = "Applies a dozen different beneficial effects at once, to fill the " +
+            description = "Applies up to 24 different beneficial effects at once, to fill the " +
                 "effects list on the HUD and Stats screen.",
             button = "Stack Many Effects"
         ) { CompanionActions.devStackEffects() }
@@ -23671,6 +24267,85 @@ private fun TouchInputRow() {
                 active = !enabled,
                 enabled = true
             ) { UiPreferences.setTouchInput(context, false) }
+        }
+    }
+}
+
+/** Input row: draw a keyboard button on the top screen ([On][Off], default Off). Tapping it raises
+ *  (or hides) the same bottom-screen keyboard as Developer Tools -> Show Keyboard, so the console
+ *  and F-keys are reachable without Developer mode or the pause menu. See [TopScreenKeyboardButton].
+ *
+ *  Not shown on the Single Screen profile: that profile ALWAYS draws its own keyboard button (it is
+ *  its only text entry), so a switch here would control nothing. */
+@Composable
+private fun TopKeyboardButtonRow() {
+    val context = LocalContext.current
+    if (remember(context) { DisplayRoles.singleScreen(context) }) return
+    val enabled by UiPreferences.topKeyboardButtonFlow().collectAsState()
+
+    Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+        Text("Keyboard button", color = Bone, fontSize = 14.sp, fontFamily = MwBody)
+        Text(
+            "A small keyboard button in the corner of the top screen. Tap it to bring up the " +
+                "keyboard on this screen, with the ` key for the console and F1 to F12. Tap again " +
+                "to put it away.",
+            color = BoneDim,
+            fontSize = 10.sp,
+            fontFamily = MwBody,
+            modifier = Modifier.padding(top = 1.dp)
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OptionPill(
+                Modifier.weight(1f),
+                label = "On",
+                active = enabled,
+                enabled = true
+            ) { UiPreferences.setTopKeyboardButton(context, true) }
+            OptionPill(
+                Modifier.weight(1f),
+                label = "Off",
+                active = !enabled,
+                enabled = true
+            ) { UiPreferences.setTopKeyboardButton(context, false) }
+        }
+    }
+}
+
+/** Input row: draw the quick slot button on the top screen ([On][Off], default Off), the same
+ *  button and bottom-of-screen slot row the Single Screen profile always has. See
+ *  [TopScreenQuickSlots]. Hidden on that profile, where it would control nothing. */
+@Composable
+private fun TopQuickSlotsButtonRow() {
+    val context = LocalContext.current
+    if (remember(context) { DisplayRoles.singleScreen(context) }) return
+    val enabled by UiPreferences.topQuickSlotsButtonFlow().collectAsState()
+
+    Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+        Text("Quick slot button", color = Bone, fontSize = 14.sp, fontFamily = MwBody)
+        Text(
+            "A small button in the corner of the top screen that shows your 10 quick slots in a " +
+                "row along the bottom. Tap a slot to use it, or Edit to assign them. Tap the " +
+                "button again to hide the row.",
+            color = BoneDim,
+            fontSize = 10.sp,
+            fontFamily = MwBody,
+            modifier = Modifier.padding(top = 1.dp)
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OptionPill(
+                Modifier.weight(1f),
+                label = "On",
+                active = enabled,
+                enabled = true
+            ) { UiPreferences.setTopQuickSlotsButton(context, true) }
+            OptionPill(
+                Modifier.weight(1f),
+                label = "Off",
+                active = !enabled,
+                enabled = true
+            ) { UiPreferences.setTopQuickSlotsButton(context, false) }
         }
     }
 }

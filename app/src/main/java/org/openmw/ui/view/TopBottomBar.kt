@@ -58,6 +58,7 @@ import org.openmw.Constants
 import org.openmw.Constants.SETTINGS_FILE
 import org.openmw.R
 import org.openmw.isControllerConnected
+import org.openmw.performance.PerformanceModes
 import org.openmw.ui.controls.UIStateManager
 import org.openmw.ui.controls.UIStateManager.editMode
 import org.openmw.ui.controls.UIStateManager.isAppLoggingEnabled
@@ -314,6 +315,7 @@ suspend fun attemptLaunchGame(
                     withContext(Dispatchers.Default) {
                         UserManageAssets(context).resourcePrepare()
                     }
+                    PerformanceModes.applyIfNeeded(context)
                     onCopyingChanged(false) // Copying complete
                     editMode = false
                     isAppLoggingEnabled = false
@@ -327,6 +329,7 @@ suspend fun attemptLaunchGame(
             withContext(Dispatchers.Default) {
                 UserManageAssets(context).resourcePrepare()
             }
+            PerformanceModes.applyIfNeeded(context)
             onCopyingChanged(false) // Copying complete
 
             isAppLoggingEnabled = false
@@ -378,6 +381,11 @@ fun resetUserSettingsFile(context: Context): Boolean {
     if (existed) {
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { context.applyGameScreenResolution() }
+            // The reset file carries the shipped defaults, so the chosen mode goes back in too.
+            runCatching {
+                PerformanceModes.forgetApplied(context)
+                PerformanceModes.applyIfNeeded(context)
+            }
                 .onFailure { Log.w("ManageAssets", "re-apply resolution after reset failed", it) }
         }
     }

@@ -134,6 +134,10 @@ import org.openmw.Constants
 import org.openmw.IdentifyScreenActivity
 import org.openmw.R
 import org.openmw.fragments.USER_CFG_DEFAULT_LINE
+import org.openmw.performance.PerformanceMode
+import org.openmw.performance.PerformanceModeButton
+import org.openmw.performance.PerformanceModeDialog
+import org.openmw.performance.PerformanceModes
 import org.openmw.ui.controls.UIStateManager
 import org.openmw.ui.controls.UIStateManager.customCFG
 import org.openmw.ui.page.main.MainPageViewModel
@@ -1213,6 +1217,12 @@ private fun SimplifiedLauncherHome(onOpenSettings: () -> Unit) {
     var isCopyingResources by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
+    // Remembered like the three flows at the top, for the same reason.
+    val performanceFlow = remember(context) { GameFilesPreferences.loadPerformanceMode(context) }
+    val performanceId by performanceFlow.collectAsState(initial = null)
+    val performanceMode = PerformanceMode.of(performanceId)
+    var showPerformanceModes by remember { mutableStateOf(false) }
+
     // Update notification state. `offeredUpdate()` is non-null for Available/Downloading/Ready.
     val updateState by UpdateChecker.state.collectAsState()
     val offeredUpdate = updateState.offeredUpdate()
@@ -1566,6 +1576,18 @@ private fun SimplifiedLauncherHome(onOpenSettings: () -> Unit) {
             }
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+        PerformanceModeButton(
+            mode = performanceMode,
+            enabled = !isCopyingResources,
+            onClick = { showPerformanceModes = true },
+            modifier = Modifier
+                .width(190.dp)
+                .height(56.dp)
+        )
         Button(
             onClick = {
                 coroutineScope.launch {
@@ -1580,7 +1602,7 @@ private fun SimplifiedLauncherHome(onOpenSettings: () -> Unit) {
             },
             enabled = playEnabled,
             modifier = Modifier
-                .fillMaxWidth()
+                .weight(1f)
                 .height(56.dp)
                 // onPlaced must come before focusRequester/the focus target so we only request
                 // focus once this node genuinely exists in the layout.
@@ -1627,6 +1649,24 @@ private fun SimplifiedLauncherHome(onOpenSettings: () -> Unit) {
                 )
             }
         }
+        }
+    }
+
+    if (showPerformanceModes) {
+        PerformanceModeDialog(
+            current = performanceMode,
+            onChoose = { mode ->
+                showPerformanceModes = false
+                coroutineScope.launch {
+                    // Written straight away, so the settings editor and the folder list already show it.
+                    if (!PerformanceModes.choose(context, mode, now = true)) {
+                        MToast(stringRes(R.string.performance_mode_failed))
+                    }
+                    refreshKey++
+                }
+            },
+            onDismiss = { showPerformanceModes = false },
+        )
     }
 
     // --- File pickers, hosted here so this screen is self-contained (same shape as the Alpha3

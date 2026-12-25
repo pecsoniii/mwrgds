@@ -1465,7 +1465,7 @@ data class GameState(
     val character: CharacterInfo = CharacterInfo(),
     /** Current combat target under the crosshair; null = no target. */
     val target: TargetInfo? = null,
-    /** Wall-clock time we last parsed a STATS line; 0 = no data yet. */
+    /** Wall-clock time the first STATS line was parsed; 0 = no data yet. */
     val lastUpdateMs: Long = 0L
 ) {
     val hasData: Boolean get() = lastUpdateMs > 0L

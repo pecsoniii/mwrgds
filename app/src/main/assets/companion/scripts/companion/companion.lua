@@ -16,10 +16,9 @@ local debugApi = nil
 pcall(function() debugApi = require('openmw.debug') end)
 
 local statsTimer = 0
-local slowTimer = 0
 local journalTimer = 0
 local STATS_INTERVAL = 0.1
-local SLOW_INTERVAL = 0.2
+local TARGET_INTERVAL = 0.2
 local JOURNAL_INTERVAL = 5.0
 
 -- Engine equipment-slot number -> companion slot label.
@@ -60,7 +59,13 @@ local function noteRingEquipped(slot)
     if slot == 12 or slot == 13 then lastRingSlot = slot end
 end
 
+-- Finished pieces of text, kept because the records behind them cannot change while a game is loaded.
+-- One table for all of them: Lua allows 200 locals per script and this one is close to that.
+local kept = { enchant = {}, items = {}, itemCount = 0, spells = {}, doors = {}, doorCount = 0, character = {} }
+
 local function jsonEscape(s)
+    -- Nearly every name and id is plain text, and one search is far cheaper than six replacements.
+    if not string.find(s, '[\\"%c]') then return s end
     s = string.gsub(s, '\\', '\\\\')
     s = string.gsub(s, '"', '\\"')
     s = string.gsub(s, '\n', '\\n')
@@ -89,12 +94,17 @@ end
 -- books), or nil if the item is not enchanted. Wrapped in pcall because the
 -- .enchant field only exists on enchantable record types.
 local function itemEnchantId(item)
-    local ok, enchId = pcall(function()
-        local rec = item.type.record(item)
-        return rec and rec.enchant
-    end)
-    if ok and enchId and enchId ~= "" then return enchId end
-    return nil
+    local id = item.recordId
+    local found = kept.enchant[id]
+    if found == nil then
+        local ok, enchId = pcall(function()
+            local rec = item.type.record(item)
+            return rec and rec.enchant
+        end)
+        found = (ok and enchId and enchId ~= "") and enchId or false
+        kept.enchant[id] = found
+    end
+    return found or nil
 end
 
 -- ===== Exporters (outbounD) =====
@@ -359,7 +369,11 @@ local function exportSpells()
     local inherent = inherentSpellIds()
 
     for _, spell in ipairs(types.Actor.spells(self)) do
-        if isCastable(spell.id) then
+        local canDelete = not inherent[spell.id]
+        local old = kept.spells[spell.id]
+        if old and old.canDelete == canDelete then
+            parts[#parts + 1] = old.line
+        elseif isCastable(spell.id) then
             local rec = core.magic.spells.records[spell.id]
             local typeStr = (rec and rec.type == core.magic.SPELL_TYPE.Power) and "power" or "spell"
             local nm = (rec and rec.name and rec.name ~= "") and rec.name or spell.id
@@ -385,6 +399,7 @@ local function exportSpells()
                 jsonEscape(spell.id), jsonEscape(nm), typeStr, jsonEscape(icon),
                 jsonEscape(effName), jsonEscape(school), cost, effectCount(rec and rec.effects),
                 deletable and ',"deletable":true' or ''))
+            kept.spells[spell.id] = { canDelete = canDelete, line = parts[#parts] }
         end
     end
 
@@ -574,8 +589,9 @@ end
 -- Returns a stable per-stack instance identifier (distinct from recordId so
 -- two stacks of the same item type can be told apart). Uses item.id (OpenMW
 -- instance RefId). Falls back to "" if the API is unavailable.
+function kept.readId(item) return tostring(item.id) end
 local function stackId(item)
-    local ok, v = pcall(function() return tostring(item.id) end)
+    local ok, v = pcall(kept.readId, item)
     if ok and v and v ~= "" then return v end
     return ""
 end
@@ -696,7 +712,32 @@ end
 --   types.NPC.stats.skills[id](self)       -> SkillStat {base, modified, modifier, damage, progress}
 --   core.stats.Attribute.records[id]    -> AttributeRecord {name, ...}
 --   core.stats.Skill.records[id]        -> SkillRecord {name, ...}
+-- True when anything exportCharacter shows differs from the last time this was asked.
+function kept.characterChanged()
+    if not kept.stats then
+        kept.stats = {}
+        for _, id in ipairs(ATTR_IDS) do kept.stats[#kept.stats + 1] = types.Actor.stats.attributes[id](self) end
+        for _, id in ipairs(SKILL_IDS) do kept.stats[#kept.stats + 1] = types.NPC.stats.skills[id](self) end
+    end
+    local seen, changed, n = kept.character, false, 0
+    local function see(value)
+        n = n + 1
+        if seen[n] ~= value then seen[n] = value; changed = true end
+    end
+    local rec = types.NPC.record(self)
+    see(rec.name); see(rec.race); see(rec.class)
+    see(types.Player.getBirthSign(self)); see(types.Actor.stats.level(self).current)
+    for i, stat in ipairs(kept.stats) do
+        see(stat.modified); see(stat.base)
+        if i > #ATTR_IDS then see(stat.progress) end
+    end
+    return changed
+end
+
 local function exportCharacter()
+    -- Numbers first; the text only when one of them moved. If the look fails, export as before.
+    local looked, changed = pcall(kept.characterChanged)
+    if looked and not changed and lastCharacterStr then return end
     local npcRec = types.NPC.record(self)
     local name = (npcRec and npcRec.name) or ""
 
@@ -794,6 +835,15 @@ end
 -- only re-emits when something actually changes (e.g. a level-up).
 local lastCharacterDetailStr = nil
 local function exportCharacterDetail()
+    -- Every text below is content-file data picked by these few values. The batch is tens of
+    -- kilobytes, so it is only put together when one of them changed.
+    local key = nil
+    pcall(function()
+        local rec = types.NPC.record(self)
+        key = table.concat({ tostring(rec.race), tostring(rec.class), tostring(types.Player.getBirthSign(self)),
+            tostring(types.Actor.stats.level(self).progress) }, '|')
+    end)
+    if key and key == kept.detailKey then return end
     local function capFirst(s)
         if not s or s == "" then return "" end
         return s:sub(1, 1):upper() .. s:sub(2)
@@ -965,6 +1015,7 @@ local function exportCharacterDetail()
 
     -- Change-detect the whole batch so it only streams when something changed.
     local blob = table.concat(all, '\n')
+    kept.detailKey = key
     if blob == lastCharacterDetailStr then return end
     lastCharacterDetailStr = blob
 
@@ -1149,7 +1200,7 @@ end
 -- Serialize a single inventory/container item to the shared item JSON shape
 -- (exactly the fields Kotlin's parseInventoryItem understands). Used by both the
 -- player inventory export and the container/looting export.
-local function itemJson(item)
+function kept.buildItemJson(item, sid)
     local ok, rec = pcall(function() return item.type.record(item) end)
     local icon = (ok and rec and rec.icon) or ""
     local weight = (ok and rec and rec.weight) or 0   -- for the loot overlay's optimistic encumbrance
@@ -1158,7 +1209,6 @@ local function itemJson(item)
     -- per-item value is exported separately by the NATIVE barter path — this field never feeds a
     -- transaction, only the sort order.
     local value = (ok and rec and rec.value) or 0
-    local sid = stackId(item)
     local cat = itemCategory(item)
     local statVal, statKey, cond = itemStats(item, cat)
     local condField = ""
@@ -1169,6 +1219,32 @@ local function itemJson(item)
         jsonEscape(item.recordId), jsonEscape(sid), jsonEscape(itemName(item)),
         item.count, cat, jsonEscape(icon), weight, value,
         jsonEscape(statVal), jsonEscape(statKey), condField, enchantJson(item))
+end
+
+function kept.readCondition(item)
+    local data = types.Item.itemData(item)
+    return data and data.condition
+end
+
+-- One line per stack, reused until the stack changes. Everything on a line comes from the item's
+-- record except the count and the condition, so those two (and the record id) decide whether a kept
+-- line still holds. Building every line on every tick was one of the largest costs of this script.
+local function itemJson(item)
+    local sid = stackId(item)
+    if sid == "" then return kept.buildItemJson(item, sid) end
+    local id, count = item.recordId, item.count
+    local ok, condition = pcall(kept.readCondition, item)
+    if not ok then condition = nil end
+    local old = kept.items[sid]
+    if old and old.id == id and old.count == count and old.condition == condition then return old.line end
+    -- Stacks come and go for as long as a session lasts; start over rather than grow without end.
+    if not old then
+        if kept.itemCount >= 2000 then kept.items, kept.itemCount = {}, 0 end
+        kept.itemCount = kept.itemCount + 1
+    end
+    local line = kept.buildItemJson(item, sid)
+    kept.items[sid] = { id = id, count = count, condition = condition, line = line }
+    return line
 end
 
 local lastInventoryStr = nil
@@ -1815,7 +1891,7 @@ end
 local function exportTarget()
     -- Age out the stored target if the actor script has gone quiet.
     if combatTargetTimer > 0 then
-        combatTargetTimer = combatTargetTimer - SLOW_INTERVAL
+        combatTargetTimer = combatTargetTimer - TARGET_INTERVAL
         if combatTargetTimer <= 0 then
             combatTarget = nil
             combatTargetTimer = 0.0
@@ -1949,8 +2025,16 @@ local lastDoorMarkersStr = nil
 local function exportDoorMarkers()
     local parts = {}
     pcall(function()
+        -- A door's place and destination are fixed, so each one is looked up once.
+        if kept.doorCount > 4000 then kept.doors, kept.doorCount = {}, 0 end
         for _, door in ipairs(nearby.doors) do
-            if types.Door.isTeleport(door) then
+            local id = door.id
+            local line = kept.doors[id]
+            if line then
+                parts[#parts + 1] = line
+            elseif line == nil and not types.Door.isTeleport(door) then
+                kept.doors[id], kept.doorCount = false, kept.doorCount + 1
+            elseif line == nil then
                 local name = ""
                 pcall(function()
                     local dc = types.Door.destCell(door)
@@ -1966,6 +2050,7 @@ local function exportDoorMarkers()
                 local pos = door.position
                 parts[#parts + 1] = string.format('{"x":%.1f,"y":%.1f,"z":%.1f,"name":"%s"}',
                     pos.x, pos.y, pos.z, jsonEscape(name))
+                kept.doors[id], kept.doorCount = parts[#parts], kept.doorCount + 1
             end
         end
     end)
@@ -2600,7 +2685,9 @@ local DEV_SKILL_INCREASES = 10
 local DEV_DAY_HOUR = 12
 local DEV_NIGHT_HOUR = 22
 local DEV_SPELLKIT_PER_SCHOOL = 2
-local DEV_STACK_EFFECT_COUNT = 12
+-- 24 (was 12, doubled Oct 29 2026) to fill the native HUD's effects box when testing what it
+-- collides with, e.g. the Single Screen quick slot row.
+local DEV_STACK_EFFECT_COUNT = 24
 local DEV_BULK_PER_TYPE = 6
 
 -- Change-detected god-mode / noclip state for the options pills. Both are real ENGINE flags
@@ -2709,16 +2796,22 @@ end
 -- with no duration expires instantly (that is what rules out abilities/instant damage here).
 local function devStackEffects()
     local added = 0
+    -- One spell per distinct first effect (effect id + its attribute/skill). Several cheap spells
+    -- share an effect, and the HUD shows ONE icon per effect, so without this the count overstated
+    -- how full the effects box gets.
+    local seen = {}
     for _, rec in ipairs(devSpellCandidates()) do
         if added >= DEV_STACK_EFFECT_COUNT then break end
-        local dur, harmful = 0, true
+        local dur, harmful, key = 0, true, nil
         pcall(function()
             local eff = rec.effects[1]
             dur = eff.duration or 0
             harmful = eff.effect.harmful and true or false
+            key = tostring(eff.id) .. "|" .. tostring(eff.affectedAttribute) .. "|" .. tostring(eff.affectedSkill)
         end)
         -- Beneficial + lasting only, so the test pile can't kill the player it is testing on.
-        if dur > 0 and not harmful then
+        if dur > 0 and not harmful and key and not seen[key] then
+            seen[key] = true
             -- effects indexes are 0-BASED here (they index the record's effect list directly via
             -- .at(index) in magicbindings.cpp), unlike most OpenMW Lua list APIs.
             local ok = pcall(function()
@@ -4198,54 +4291,73 @@ end
 
 -- ===== Handlers =====
 
--- The 0.2s exports, run one group per frame over the frames after the tick fires. All of them
--- in a single frame took ~17 ms on the Duo Lite (40-60 ms at worst), longer than the render it
--- runs beside, so the main thread waited on Lua every 0.2s. Inventory and character detail are
--- the two heaviest (~5 and ~4 ms) and sit in different groups. The order is the old one, cut
--- into pieces, and each export still runs once per tick.
-local SLOW_GROUPS = {
-    { exportSpells, exportSpellChances, exportSelectedSpell },
-    { exportInventory, exportEquipment, exportAmmo, exportEquippedCharge },
-    { exportActiveEffects, exportCharacter, exportCharacterDetail },
-    { exportTarget, exportPlayerStatus, exportDoorMarkers, exportNightWeight, exportWeather, exportDevState },
-}
-local slowGroup = 0
-local journalDue = false
+-- The main thread waits for this script whenever it takes longer than the render it runs beside, so
+-- the exports are spread out. All of them in a single frame once took ~17 ms on the Duo Lite (40-60
+-- ms at worst), with inventory and character detail the heaviest. Running one group per frame helped
+-- fast frames only: below ~20 fps every frame carried a group.
+local onUpdate, onQuestUpdate
+do
+    -- Each export with its own period in seconds. What the HUD shows moves quickly; lists and sheets
+    -- that only change through the player's own actions can wait, and those actions export right away
+    -- anyway (see dispatchCommand).
+    local EXPORTS = {
+        { exportTarget, TARGET_INTERVAL }, { exportSelectedSpell, 0.2 }, { exportAmmo, 0.2 },
+        { exportEquippedCharge, 0.4 }, { exportActiveEffects, 0.4 }, { exportEquipment, 0.4 },
+        { exportNightWeight, 0.4 }, { exportPlayerStatus, 1.0 }, { exportInventory, 0.8 },
+        { exportSpellChances, 0.8 }, { exportCharacter, 0.8 }, { exportCharacterDetail, 1.6 },
+        { exportSpells, 1.6 }, { exportDoorMarkers, 1.0 }, { exportWeather, 1.0 }, { exportDevState, 1.0 },
+    }
+    -- Seconds an update may spend on them. The one that has waited longest always runs, so none
+    -- starves on a slow frame; the budget only decides how many follow it.
+    local EXPORT_BUDGET = 0.0015
+    local clock = 0
 
-local function onUpdate(dt)
-    statsTimer = statsTimer + dt
-    if statsTimer >= STATS_INTERVAL then
-        statsTimer = 0
-        exportStats()
-        exportMovementModes()
+    local function runDueExports(dt)
+        clock = clock + dt
+        local stopAt = core.getRealTime() + EXPORT_BUDGET
+        for _ = 1, #EXPORTS do
+            local due, longest = nil, 0
+            for _, e in ipairs(EXPORTS) do
+                local late = clock - (e.next or 0)
+                if late >= longest then due, longest = e, late end
+            end
+            if not due then return end
+            due.next = clock + due[2]
+            due[1]()
+            if core.getRealTime() >= stopAt then return end
+        end
     end
-    slowTimer = slowTimer + dt
-    -- Not restarted mid-way: below ~20 fps the tick would come round again before the last
-    -- group had run, and those exports would never run at all.
-    -- Leave a frame for a due journal export, even when the slow groups run back-to-back.
-    if slowTimer >= SLOW_INTERVAL and slowGroup == 0 and not journalDue then
-        slowTimer = 0
-        slowGroup = 1
+
+    -- The quest list only changes together with the journal, so the walk over every quest in the game
+    -- follows a quest update, with a slow repeat as a safety net.
+    local QUEST_RECHECK_INTERVAL = 60.0
+    local questTimer = QUEST_RECHECK_INTERVAL
+
+    function onQuestUpdate()
+        questTimer = QUEST_RECHECK_INTERVAL
     end
-    local ranGroup = false
-    if slowGroup > 0 then
-        for _, fn in ipairs(SLOW_GROUPS[slowGroup]) do fn() end
-        slowGroup = slowGroup < #SLOW_GROUPS and slowGroup + 1 or 0
-        ranGroup = true
-    end
-    journalTimer = journalTimer + dt
-    if journalTimer >= JOURNAL_INTERVAL then
-        journalTimer = 0
-        journalDue = true
-    end
-    -- Waits for a frame with no slow group: getQuests() alone is 6-18 ms.
-    if journalDue and not ranGroup then
-        journalDue = false
-        exportJournal()
-        -- Rides the journal tick rather than the 0.2s slow one: the quest list changes about as
-        -- often as the journal does, and both are change-detected, so an unchanged tick costs one
-        -- walk of getQuests() every 5s instead of every 0.2s.
-        exportQuests()
+
+    function onUpdate(dt)
+        statsTimer = statsTimer + dt
+        if statsTimer >= STATS_INTERVAL then
+            statsTimer = 0
+            exportStats()
+            exportMovementModes()
+        end
+        journalTimer = journalTimer + dt
+        questTimer = questTimer + dt
+        if journalTimer >= JOURNAL_INTERVAL then
+            journalTimer = 0
+            exportJournal()
+            if questTimer >= QUEST_RECHECK_INTERVAL then
+                questTimer = 0
+                exportQuests()
+            end
+            -- That was this frame's share: both can take several milliseconds.
+            clock = clock + dt
+            return
+        end
+        runDueExports(dt)
     end
 end
 
@@ -4348,6 +4460,7 @@ end
 return {
     engineHandlers = {
         onUpdate = onUpdate,
+        onQuestUpdate = onQuestUpdate,
         onFrame = onFrame,
         onActive = onActive,
         onConsoleCommand = onConsoleCommand,
