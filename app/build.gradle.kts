@@ -331,6 +331,8 @@ android {
             isJniDebuggable = false*/
         }
     }
+    // The release-only lint pass reads the extracted engine folder without declaring it, which fails the build.
+    if (prebuiltEngineMode) lint { checkReleaseBuilds = false }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
